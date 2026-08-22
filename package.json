@@ -1,0 +1,32 @@
+{
+  "name": "product-b",
+  "version": "0.1.0-phase1",
+  "private": true,
+  "description": "Product B — personal learning intelligence system. Phase 1 (Foundation) scaffold only: repo, CI, env config, database schema. No domain logic, no screens, no API routes yet — see README.md and Stage 6 §22 / Stage 8 for the full build order.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint . --ext .ts,.tsx",
+    "typecheck": "tsc --noEmit",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate:dev": "prisma migrate dev",
+    "prisma:migrate:deploy": "prisma migrate deploy",
+    "prisma:validate": "prisma validate"
+  },
+  "dependencies": {
+    "next": "^14.2.0",
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0",
+    "@prisma/client": "^5.15.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "prisma": "^5.15.0",
+    "eslint": "^8.57.0",
+    "eslint-config-next": "^14.2.0",
+    "@types/node": "^20.14.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0"
+  }
+}

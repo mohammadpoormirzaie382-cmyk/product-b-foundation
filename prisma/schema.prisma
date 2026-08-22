@@ -1,0 +1,950 @@
+// ============================================================================
+// Product B — Prisma schema
+// Direct translation of the FROZEN Stage 2.1 database schema specification,
+// as patched by Stage 2.1's own review pass, plus the single Stage 7 addition
+// (RecommendationLog.scoringConfigVersion). No new entity, relationship, or
+// business rule is introduced here beyond what those stages already decided.
+//
+// Invariants that Postgres/Prisma cannot express directly (documented, not
+// silently dropped — each is enforced at the application layer per the
+// originating stage's own decision):
+//   - ConceptPrerequisite: concept_id and prerequisite_concept_id must share
+//     the same curriculum_version_id (Stage 2.1 patch — app-layer rule)
+//   - QuestionAttempt.studentId must equal its AssessmentSession.studentId
+//     (Stage 6 §12 — app-layer transaction invariant)
+//   - QuestionProvenance's category/source/exam_year consistency rule is
+//     expressed below as a CHECK constraint added via a supplementary raw-SQL
+//     migration (Prisma's declarative schema does not model multi-column
+//     conditional CHECK constraints in this version) — see
+//     prisma/migrations/xxxx_add_question_provenance_check/migration.sql
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Identity & Consent
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  student
+  admin
+}
+
+model User {
+  id           String    @id @default(uuid())
+  role         UserRole
+  email        String?   @unique
+  phone        String?   @unique
+  passwordHash String?   @map("password_hash")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  deletedAt    DateTime? @map("deleted_at")
+  // Stage 2.1 patch — tombstone deletion model (Stage 2.1 §8 / Stage 6 §17)
+  isDeleted    Boolean   @default(false) @map("is_deleted")
+
+  studentProfile   StudentProfile?
+  adminUser        AdminUser?
+  consentRecords   ConsentRecord[]
+  exportRequests   DataExportRequest[]
+  deletionRequests DataDeletionRequest[]
+  auditActions     AuditLog[]
+  evidenceActorOf  MasteryEvidenceLog[] @relation("EvidenceActor")
+
+  @@map("users")
+}
+
+model StudentProfile {
+  userId                String    @id @map("user_id")
+  user                  User      @relation(fields: [userId], references: [id])
+  displayName           String    @map("display_name")
+  gradeId               String    @map("grade_id")
+  grade                 Grade     @relation(fields: [gradeId], references: [id])
+  trackId               String    @map("track_id")
+  track                 Track     @relation(fields: [trackId], references: [id])
+  academicYear          String    @map("academic_year")
+  // Accepted debt (Stage 2.1 §34 / §17): no DB-level FK array support in
+  // Postgres — validated at the application layer against Subject.id.
+  subjects              String[]
+  onboardingCompletedAt DateTime? @map("onboarding_completed_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
+
+  guardianLinks        GuardianLink[]
+  objectiveProfiles    ObjectiveWeightProfile[]
+  examEvents           ExamEvent[]
+  assessmentSessions   AssessmentSession[]
+  questionAttempts     QuestionAttempt[]
+  masteryStates        MasteryState[]
+  confidenceReports    ConfidenceSelfReport[]
+  behaviorSnapshots    BehaviorSnapshot[]
+  wellbeingSignals     WellbeingSignal[]
+  recommendationLogs   RecommendationLog[]
+  studyPlans           StudyPlan[]
+  revisionQueueItems   RevisionQueueItem[]
+  performanceSnapshots PerformanceSnapshot[]
+  notificationLogs     NotificationLog[]
+  entitlement          Entitlement?
+  usageCounters        UsageCounter[]
+
+  @@index([gradeId, trackId])
+  @@map("student_profiles")
+}
+
+// Stub table — populated only if/when the guardian-consent legal question
+// (still open since Stage 1) is resolved. No active logic depends on it.
+model GuardianLink {
+  id               String    @id @default(uuid())
+  studentId        String    @map("student_id")
+  student          StudentProfile @relation(fields: [studentId], references: [userId])
+  guardianContact  String    @map("guardian_contact")
+  relationship     String?
+  verifiedAt       DateTime? @map("verified_at")
+
+  @@map("guardian_links")
+}
+
+enum ConsentType {
+  terms
+  data_processing
+  wellbeing_signal_opt_in
+}
+
+model ConsentRecord {
+  id          String      @id @default(uuid())
+  userId      String      @map("user_id")
+  user        User        @relation(fields: [userId], references: [id])
+  consentType ConsentType @map("consent_type")
+  granted     Boolean
+  recordedAt  DateTime    @default(now()) @map("recorded_at")
+
+  @@index([userId, consentType])
+  @@map("consent_records")
+}
+
+enum RequestStatus {
+  pending
+  processing
+  completed
+  failed
+}
+
+model DataExportRequest {
+  id          String        @id @default(uuid())
+  userId      String        @map("user_id")
+  user        User          @relation(fields: [userId], references: [id])
+  status      RequestStatus @default(pending)
+  requestedAt DateTime      @default(now()) @map("requested_at")
+  completedAt DateTime?     @map("completed_at")
+
+  @@map("data_export_requests")
+}
+
+model DataDeletionRequest {
+  id          String        @id @default(uuid())
+  userId      String        @map("user_id")
+  user        User          @relation(fields: [userId], references: [id])
+  status      RequestStatus @default(pending)
+  requestedAt DateTime      @default(now()) @map("requested_at")
+  completedAt DateTime?     @map("completed_at")
+
+  @@map("data_deletion_requests")
+}
+
+// ---------------------------------------------------------------------------
+// Curriculum Graph
+// ---------------------------------------------------------------------------
+
+model Track {
+  id   String @id @default(uuid())
+  name String @unique
+
+  subjects        Subject[]
+  studentProfiles StudentProfile[]
+
+  @@map("tracks")
+}
+
+model Grade {
+  id    String @id @default(uuid())
+  level Int    @unique // CHECK (level BETWEEN 10 AND 12) — added via raw-SQL migration
+
+  subjects        Subject[]
+  studentProfiles StudentProfile[]
+
+  @@map("grades")
+}
+
+model Subject {
+  id      String @id @default(uuid())
+  name    String
+  trackId String @map("track_id")
+  track   Track  @relation(fields: [trackId], references: [id])
+  gradeId String @map("grade_id")
+  grade   Grade  @relation(fields: [gradeId], references: [id])
+
+  textbooks   Textbook[]
+  examEvents  ExamEvent[]
+  performanceSnapshots PerformanceSnapshot[]
+
+  @@unique([name, trackId, gradeId])
+  @@map("subjects")
+}
+
+model Textbook {
+  id                  String          @id @default(uuid())
+  subjectId           String          @map("subject_id")
+  subject             Subject         @relation(fields: [subjectId], references: [id])
+  title               String
+  curriculumVersionId String          @map("curriculum_version_id")
+  curriculumVersion   CurriculumVersion @relation(fields: [curriculumVersionId], references: [id])
+
+  chapters Chapter[]
+
+  @@map("textbooks")
+}
+
+model Chapter {
+  id         String   @id @default(uuid())
+  textbookId String   @map("textbook_id")
+  textbook   Textbook @relation(fields: [textbookId], references: [id])
+  orderIndex Int      @map("order_index")
+  title      String
+
+  topics Topic[]
+
+  @@unique([textbookId, orderIndex])
+  @@map("chapters")
+}
+
+model Topic {
+  id         String  @id @default(uuid())
+  chapterId  String  @map("chapter_id")
+  chapter    Chapter @relation(fields: [chapterId], references: [id])
+  title      String
+  orderIndex Int     @map("order_index")
+
+  concepts Concept[]
+
+  @@map("topics")
+}
+
+enum CognitiveType {
+  recall
+  conceptual
+  procedural
+  mixed
+}
+
+model Concept {
+  id                  String          @id @default(uuid())
+  topicId             String          @map("topic_id")
+  topic               Topic           @relation(fields: [topicId], references: [id])
+  title               String
+  importanceWeight    Decimal         @default(0.50) @map("importance_weight") @db.Decimal(3, 2)
+  cognitiveType       CognitiveType   @map("cognitive_type")
+  curriculumVersionId String          @map("curriculum_version_id")
+  curriculumVersion   CurriculumVersion @relation(fields: [curriculumVersionId], references: [id])
+
+  questions            Question[]
+  canonicalMethod      CanonicalMethod?
+  masteryStates        MasteryState[]
+  confidenceReports    ConfidenceSelfReport[]
+  revisionQueueItems   RevisionQueueItem[]
+  recommendationLogs   RecommendationLog[]
+  tasks                Task[]
+  mistakesRootCause     Mistake[] @relation("RootCauseConcept")
+
+  prerequisiteOf ConceptPrerequisite[] @relation("ConceptToPrerequisite")
+  prerequisites  ConceptPrerequisite[] @relation("PrerequisiteToConcept")
+
+  @@index([topicId])
+  @@map("concepts")
+}
+
+// Self-referencing edge table — the graph root-cause chain (Stage 1.5 §5b)
+// traverses this. Acyclicity and cross-version consistency are enforced at
+// the application layer, not by a DB constraint (Stage 2.1 §12/§25, reaffirmed
+// unchanged by Stage 2.1's patch and Stage 6 §3).
+model ConceptPrerequisite {
+  conceptId             String  @map("concept_id")
+  concept               Concept @relation("ConceptToPrerequisite", fields: [conceptId], references: [id])
+  prerequisiteConceptId String  @map("prerequisite_concept_id")
+  prerequisiteConcept   Concept @relation("PrerequisiteToConcept", fields: [prerequisiteConceptId], references: [id])
+
+  @@id([conceptId, prerequisiteConceptId])
+  @@map("concept_prerequisites")
+}
+
+model CurriculumVersion {
+  id             String              @id @default(uuid())
+  label          String
+  effectiveFrom  DateTime            @map("effective_from")
+  supersededById String?             @map("superseded_by")
+  supersededBy   CurriculumVersion?  @relation("VersionChain", fields: [supersededById], references: [id])
+  supersedes     CurriculumVersion[] @relation("VersionChain")
+
+  textbooks Textbook[]
+  concepts  Concept[]
+
+  @@map("curriculum_versions")
+}
+
+// ---------------------------------------------------------------------------
+// Objective Model
+// ---------------------------------------------------------------------------
+
+enum ObjectiveWeightSource {
+  self_reported
+  grade_default
+}
+
+// Append-only by design (Stage 2.1 §22/§29) — a change is a new row, never an
+// update. "Current" is a query convention (latest effectiveFrom), not a DB
+// constraint (a precise wording correction made in Stage 6's adversarial review).
+model ObjectiveWeightProfile {
+  id               String                @id @default(uuid())
+  studentId        String                @map("student_id")
+  student          StudentProfile        @relation(fields: [studentId], references: [userId])
+  finalExamWeight  Decimal               @map("final_exam_weight") @db.Decimal(3, 2)
+  konkurWeight     Decimal               @map("konkur_weight") @db.Decimal(3, 2)
+  source           ObjectiveWeightSource @default(grade_default)
+  effectiveFrom    DateTime              @default(now()) @map("effective_from")
+  // CHECK (final_exam_weight + konkur_weight = 1.00) — added via raw-SQL migration
+
+  recommendationLogs RecommendationLog[]
+
+  @@map("objective_weight_profiles")
+}
+
+enum ExamType {
+  final
+  konkur
+  school_test
+}
+
+model ExamEvent {
+  id        String   @id @default(uuid())
+  studentId String   @map("student_id")
+  student   StudentProfile @relation(fields: [studentId], references: [userId])
+  examType  ExamType @map("exam_type")
+  subjectId String?  @map("subject_id")
+  subject   Subject? @relation(fields: [subjectId], references: [id])
+  date      DateTime @db.Date
+
+  @@index([studentId, date])
+  @@map("exam_events")
+}
+
+// ---------------------------------------------------------------------------
+// Content
+// ---------------------------------------------------------------------------
+
+enum QuestionType {
+  mcq
+  descriptive
+  numeric
+}
+
+enum CognitiveDemand {
+  recall
+  application
+  multi_step
+  analysis
+}
+
+model Question {
+  id                    String          @id @default(uuid())
+  conceptId             String          @map("concept_id")
+  concept               Concept         @relation(fields: [conceptId], references: [id])
+  questionType          QuestionType    @map("question_type")
+  cognitiveDemand       CognitiveDemand @map("cognitive_demand")
+  calibratedDifficulty  Decimal         @default(0.500) @map("calibrated_difficulty") @db.Decimal(4, 3)
+  estimatedTimeSeconds  Int             @map("estimated_time_seconds")
+  body                  String
+  answerKey             String          @map("answer_key")
+  createdAt             DateTime        @default(now()) @map("created_at")
+  isActive              Boolean         @default(true) @map("is_active")
+
+  provenance QuestionProvenance?
+  tags       QuestionTag[]
+  attempts   QuestionAttempt[]
+
+  @@index([conceptId, calibratedDifficulty])
+  @@map("questions")
+}
+
+enum ProvenanceCategory {
+  verified_real
+  licensed_imported
+  ai_generated
+  user_created
+}
+
+enum VerificationStatus {
+  unverified
+  reviewed
+  verified
+}
+
+// CHECK constraint (Stage 2.1, relaxed per Stage 2.1's own patch — Change 8):
+//   category IN ('verified_real','licensed_imported') => source_name NOT NULL
+//   category = 'verified_real' additionally => exam_year NOT NULL
+//   category IN ('ai_generated','user_created') => source_name IS NULL AND exam_year IS NULL
+// Added via a supplementary raw-SQL migration — see migrations/ directory.
+model QuestionProvenance {
+  questionId         String              @id @map("question_id")
+  question           Question            @relation(fields: [questionId], references: [id])
+  category           ProvenanceCategory
+  sourceName         String?             @map("source_name")
+  examYear           Int?                @map("exam_year")
+  referenceId        String?             @map("reference_id")
+  licensingStatus    String?             @map("licensing_status") // accepted debt — TEXT for MVP, per Stage 2.1 §13/§16
+  verificationStatus VerificationStatus  @default(unverified) @map("verification_status")
+
+  @@map("question_provenance")
+}
+
+enum ExamRelevanceTag {
+  final_exam_relevant
+  konkur_relevant
+  both
+}
+
+model QuestionTag {
+  questionId String           @map("question_id")
+  question   Question         @relation(fields: [questionId], references: [id])
+  tag        ExamRelevanceTag
+
+  @@id([questionId, tag])
+  @@map("question_tags")
+}
+
+model CanonicalMethod {
+  id                 String              @id @default(uuid())
+  conceptId          String              @unique @map("concept_id")
+  concept            Concept             @relation(fields: [conceptId], references: [id])
+  standardMethod     String              @map("standard_method")
+  requiredFormulas   String[]            @map("required_formulas")
+  reasoningPattern   String              @map("reasoning_pattern")
+  commonMistakes     String[]            @map("common_mistakes")
+  verificationStatus VerificationStatus  @default(unverified) @map("verification_status")
+  reviewedById       String?             @map("reviewed_by")
+  reviewedBy         AdminUser?          @relation(fields: [reviewedById], references: [id])
+  reviewedAt         DateTime?           @map("reviewed_at")
+
+  alternatives CanonicalMethodAlternative[]
+
+  @@map("canonical_methods")
+}
+
+model CanonicalMethodAlternative {
+  id                String          @id @default(uuid())
+  canonicalMethodId String          @map("canonical_method_id")
+  canonicalMethod   CanonicalMethod @relation(fields: [canonicalMethodId], references: [id])
+  description       String
+  isDiscouraged     Boolean         @default(false) @map("is_discouraged")
+
+  @@map("canonical_method_alternatives")
+}
+
+// ---------------------------------------------------------------------------
+// Student Intelligence / State
+// ---------------------------------------------------------------------------
+
+enum MasteryStateLevel {
+  unknown
+  emerging
+  fragile
+  developing
+  functional
+  strong
+  mastered
+}
+
+enum EstimateConfidence {
+  very_low
+  low
+  moderate
+  high
+  very_high
+}
+
+// Mutable, current-state projection (Stage 2.1 §23/§30) — recalculable from
+// MasteryEvidenceLog. `version` added per Stage 2.1's patch (Change 6 area /
+// Finding F9) for optimistic concurrency — bounded retry loop is an
+// application-layer concern, not expressible in the schema itself.
+model MasteryState {
+  id                String             @id @default(uuid())
+  studentId         String             @map("student_id")
+  student           StudentProfile     @relation(fields: [studentId], references: [userId])
+  conceptId         String             @map("concept_id")
+  concept           Concept            @relation(fields: [conceptId], references: [id])
+  exposureCount     Int                @default(0) @map("exposure_count")
+  recallScore       Decimal            @default(0) @map("recall_score") @db.Decimal(4, 3)
+  conceptualScore   Decimal            @default(0) @map("conceptual_score") @db.Decimal(4, 3)
+  proceduralScore   Decimal            @default(0) @map("procedural_score") @db.Decimal(4, 3)
+  accuracy          Decimal            @default(0) @db.Decimal(4, 3)
+  speedPercentile   Decimal?           @map("speed_percentile") @db.Decimal(4, 3)
+  confidenceGap     Decimal?           @map("confidence_gap") @db.Decimal(4, 3)
+  retentionRisk     Decimal            @default(1.0) @map("retention_risk") @db.Decimal(4, 3)
+  masteryState      MasteryStateLevel  @default(unknown) @map("mastery_state")
+  estimateConfidence EstimateConfidence @default(very_low) @map("estimate_confidence")
+  lastEvidenceAt    DateTime?          @map("last_evidence_at")
+  updatedAt         DateTime           @updatedAt @map("updated_at")
+  version           Int                @default(1) // optimistic concurrency (Stage 2.1 patch)
+
+  evidenceLog MasteryEvidenceLog[]
+
+  @@unique([studentId, conceptId])
+  @@index([studentId, masteryState])
+  @@index([conceptId, retentionRisk])
+  @@map("mastery_states")
+}
+
+enum MasteryDimension {
+  recall
+  conceptual
+  procedural
+  accuracy
+  speed
+  retention_risk
+}
+
+// Append-only evidentiary spine (Stage 2.1 §29, reaffirmed Stage 7 §8d).
+// UNIQUE(questionAttemptId, dimension) is scoped to non-null attempt IDs at
+// the application layer (Postgres partial unique index — see migration) so
+// legitimate multiple admin-correction rows remain possible.
+model MasteryEvidenceLog {
+  id               String            @id @default(uuid())
+  masteryStateId   String            @map("mastery_state_id")
+  masteryState     MasteryState      @relation(fields: [masteryStateId], references: [id])
+  questionAttemptId String?          @map("question_attempt_id")
+  questionAttempt  QuestionAttempt?  @relation(fields: [questionAttemptId], references: [id])
+  dimension        MasteryDimension
+  delta            Decimal           @db.Decimal(5, 3)
+  resultingValue   Decimal           @map("resulting_value") @db.Decimal(4, 3)
+  recordedAt       DateTime          @default(now()) @map("recorded_at")
+  // actor_id — added per Stage 2.1's patch (Finding F7), populated for
+  // admin-correction rows only.
+  actorId          String?           @map("actor_id")
+  actor            User?             @relation("EvidenceActor", fields: [actorId], references: [id])
+
+  @@index([masteryStateId, recordedAt])
+  @@map("mastery_evidence_log")
+}
+
+model ConfidenceSelfReport {
+  id         String   @id @default(uuid())
+  studentId  String   @map("student_id")
+  student    StudentProfile @relation(fields: [studentId], references: [userId])
+  conceptId  String   @map("concept_id")
+  concept    Concept  @relation(fields: [conceptId], references: [id])
+  selfRating Decimal  @map("self_rating") @db.Decimal(4, 3)
+  recordedAt DateTime @default(now()) @map("recorded_at")
+
+  @@index([studentId, conceptId, recordedAt])
+  @@map("confidence_self_reports")
+}
+
+model BehaviorSnapshot {
+  id                String         @id @default(uuid())
+  studentId         String         @map("student_id")
+  student           StudentProfile @relation(fields: [studentId], references: [userId])
+  windowStart       DateTime       @map("window_start") @db.Date
+  windowEnd         DateTime       @map("window_end") @db.Date
+  completionRate    Decimal        @map("completion_rate") @db.Decimal(4, 3)
+  consistencyScore  Decimal        @map("consistency_score") @db.Decimal(4, 3)
+
+  @@unique([studentId, windowStart, windowEnd])
+  @@map("behavior_snapshots")
+}
+
+enum WellbeingSignalType {
+  fatigue
+  high_workload
+  low_concentration
+  stress
+}
+
+model WellbeingSignal {
+  id         String              @id @default(uuid())
+  studentId  String              @map("student_id")
+  student    StudentProfile      @relation(fields: [studentId], references: [userId])
+  signal     WellbeingSignalType
+  recordedAt DateTime            @default(now()) @map("recorded_at")
+  expiresAt  DateTime            @map("expires_at") // hard TTL, purged by scheduled job (Stage 2.1 §24)
+
+  @@map("wellbeing_signals")
+}
+
+// ---------------------------------------------------------------------------
+// Assessment
+// ---------------------------------------------------------------------------
+
+enum SessionType {
+  diagnostic
+  practice
+  exam_simulation
+  revision
+}
+
+model AssessmentSession {
+  id          String      @id @default(uuid())
+  studentId   String      @map("student_id")
+  student     StudentProfile @relation(fields: [studentId], references: [userId])
+  sessionType SessionType @map("session_type")
+  startedAt   DateTime    @default(now()) @map("started_at")
+  completedAt DateTime?   @map("completed_at")
+
+  attempts QuestionAttempt[]
+
+  @@index([studentId, sessionType, startedAt])
+  @@map("assessment_sessions")
+}
+
+enum GradedBy {
+  auto
+  ai_assisted
+  admin
+}
+
+// Immutability taxonomy (Stage 6 §7, restated per Stage 2.1's patch):
+// response / submittedAt / responseTimeMs are immutable once written.
+// isCorrect / gradedBy / gradedAt form a separate, mutable grading sub-state.
+model QuestionAttempt {
+  id              String    @id @default(uuid())
+  sessionId       String    @map("session_id")
+  session         AssessmentSession @relation(fields: [sessionId], references: [id])
+  questionId      String    @map("question_id")
+  question        Question  @relation(fields: [questionId], references: [id])
+  // Denormalized deliberately (Stage 2.1 §27) to support the selection
+  // engine's repetition-cooldown index directly — application layer must
+  // enforce studentId === session.studentId at write time (Stage 6 §12).
+  studentId       String    @map("student_id")
+  student         StudentProfile @relation(fields: [studentId], references: [userId])
+  response        String
+  isCorrect       Boolean?  @map("is_correct")
+  responseTimeMs  Int       @map("response_time_ms")
+  submittedAt     DateTime  @default(now()) @map("submitted_at")
+  gradedBy        GradedBy? @map("graded_by")
+  gradedAt        DateTime? @map("graded_at") // added per Stage 2.1 patch (Finding F3)
+
+  evidenceLog MasteryEvidenceLog[]
+  mistake     Mistake?
+  tasks       Task[]
+
+  @@index([studentId, questionId, submittedAt])
+  @@index([sessionId])
+  @@map("question_attempts")
+}
+
+enum MistakeCategory {
+  knowledge_gap
+  conceptual
+  prerequisite_weakness
+  calculation_error
+  careless
+  misreading
+  weak_recall
+  poor_strategy
+  time_pressure
+  guessing
+  overconfidence
+  underconfidence
+  uncertain
+}
+
+enum ClassificationConfidence {
+  low
+  moderate
+  high
+}
+
+enum ClassifiedBy {
+  deterministic
+  llm_assisted
+}
+
+// Mutable, single row per attempt (UNIQUE below) — NOT append-only. This is
+// the exact resolution of the Stage 2 -> Stage 2.1 adversarial-review
+// contradiction (Finding F1): Mistake is mutable-until-finalized, 1:1 with
+// QuestionAttempt, updated in place on reclassification. No history table
+// at MVP (Stage 6 §17 / Stage 7 explicit non-goal).
+model Mistake {
+  id                       String                   @id @default(uuid())
+  questionAttemptId        String                   @unique @map("question_attempt_id")
+  questionAttempt          QuestionAttempt          @relation(fields: [questionAttemptId], references: [id])
+  category                 MistakeCategory
+  classificationConfidence ClassificationConfidence @map("classification_confidence")
+  rootCauseConceptId       String?                  @map("root_cause_concept_id")
+  rootCauseConcept         Concept?                 @relation("RootCauseConcept", fields: [rootCauseConceptId], references: [id])
+  classifiedBy             ClassifiedBy             @map("classified_by")
+  classifiedAt             DateTime                 @default(now()) @map("classified_at")
+
+  @@map("mistakes")
+}
+
+// ---------------------------------------------------------------------------
+// Decision Layer
+// ---------------------------------------------------------------------------
+
+// Append-only (Stage 2.1 §29) — this is what makes explanations auditable.
+// objectiveWeightProfileId (NOT NULL) closes the Stage 2.1 patch's Finding F5.
+// scoringConfigVersion is the single Stage 7 addition (§8a) — nullable,
+// historical rows predating this field remain null, never backfilled.
+model RecommendationLog {
+  id                       String                 @id @default(uuid())
+  studentId                String                 @map("student_id")
+  student                  StudentProfile         @relation(fields: [studentId], references: [userId])
+  generatedAt              DateTime               @default(now()) @map("generated_at")
+  topActionType            String                 @map("top_action_type")
+  targetConceptId          String?                @map("target_concept_id")
+  targetConcept            Concept?               @relation(fields: [targetConceptId], references: [id])
+  scoreBreakdown           Json                   @map("score_breakdown")
+  explanationText          String                 @map("explanation_text")
+  objectiveWeightProfileId String                 @map("objective_weight_profile_id")
+  objectiveWeightProfile   ObjectiveWeightProfile  @relation(fields: [objectiveWeightProfileId], references: [id])
+  scoringConfigVersion     String?                @map("scoring_config_version") // Stage 7 §8a
+
+  tasks Task[]
+
+  @@index([studentId, generatedAt])
+  @@map("recommendation_logs")
+}
+
+enum PlanMode {
+  normal
+  emergency_exam
+}
+
+model StudyPlan {
+  id          String   @id @default(uuid())
+  studentId   String   @map("student_id")
+  student     StudentProfile @relation(fields: [studentId], references: [userId])
+  planDate    DateTime @map("plan_date") @db.Date
+  mode        PlanMode @default(normal)
+  generatedAt DateTime @default(now()) @map("generated_at")
+
+  tasks Task[]
+
+  @@unique([studentId, planDate])
+  @@map("study_plans")
+}
+
+enum TaskType {
+  learn
+  review
+  practice
+  mini_test
+  revision
+  rest
+}
+
+enum TaskStatus {
+  pending
+  completed
+  missed
+}
+
+model Task {
+  id                  String             @id @default(uuid())
+  studyPlanId         String             @map("study_plan_id")
+  studyPlan           StudyPlan          @relation(fields: [studyPlanId], references: [id])
+  recommendationLogId String?            @map("recommendation_log_id")
+  recommendationLog   RecommendationLog? @relation(fields: [recommendationLogId], references: [id])
+  conceptId           String?            @map("concept_id")
+  concept             Concept?           @relation(fields: [conceptId], references: [id])
+  taskType            TaskType           @map("task_type")
+  estimatedMinutes    Int                @map("estimated_minutes")
+  status              TaskStatus         @default(pending)
+  completedAt         DateTime?          @map("completed_at")
+
+  attempts QuestionAttempt[]
+
+  @@index([studyPlanId, status])
+  @@map("tasks")
+}
+
+model RevisionQueueItem {
+  id            String    @id @default(uuid())
+  studentId     String    @map("student_id")
+  student       StudentProfile @relation(fields: [studentId], references: [userId])
+  conceptId     String    @map("concept_id")
+  concept       Concept   @relation(fields: [conceptId], references: [id])
+  priorityScore Decimal   @map("priority_score") @db.Decimal(5, 3)
+  dueAt         DateTime  @map("due_at")
+  resolvedAt    DateTime? @map("resolved_at")
+
+  @@unique([studentId, conceptId, dueAt])
+  @@index([studentId, dueAt])
+  @@map("revision_queue_items")
+}
+
+// ---------------------------------------------------------------------------
+// Analytics
+// ---------------------------------------------------------------------------
+
+model PerformanceSnapshot {
+  id          String   @id @default(uuid())
+  studentId   String   @map("student_id")
+  student     StudentProfile @relation(fields: [studentId], references: [userId])
+  periodStart DateTime @map("period_start") @db.Date
+  periodEnd   DateTime @map("period_end") @db.Date
+  subjectId   String?  @map("subject_id")
+  subject     Subject? @relation(fields: [subjectId], references: [id])
+  metrics     Json
+
+  @@unique([studentId, periodStart, periodEnd, subjectId])
+  @@map("performance_snapshots")
+}
+
+// ---------------------------------------------------------------------------
+// Notification
+// ---------------------------------------------------------------------------
+
+model NotificationRule {
+  id          String   @id @default(uuid())
+  // [INSUFFICIENTLY SPECIFIED per Stage 2.1 Finding F16 — trigger_type's
+  // actual value domain was never enumerated. Modeled as String, not enum,
+  // until that domain question is resolved (a content/product decision, not
+  // a schema one). Do not silently invent values here.
+  triggerType String   @map("trigger_type")
+  isActive    Boolean  @default(true) @map("is_active")
+  maxPerDay   Int      @default(3) @map("max_per_day")
+
+  logs NotificationLog[]
+
+  @@map("notification_rules")
+}
+
+model NotificationLog {
+  id        String           @id @default(uuid())
+  studentId String           @map("student_id")
+  student   StudentProfile   @relation(fields: [studentId], references: [userId])
+  ruleId    String           @map("rule_id")
+  rule      NotificationRule @relation(fields: [ruleId], references: [id])
+  sentAt    DateTime         @default(now()) @map("sent_at")
+
+  @@index([studentId, sentAt])
+  @@map("notification_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Entitlement
+// ---------------------------------------------------------------------------
+
+model Plan {
+  id       String @id @default(uuid())
+  name     String @unique
+  features Json
+  limits   Json
+
+  entitlements Entitlement[]
+
+  @@map("plans")
+}
+
+enum EntitlementStatus {
+  trial
+  active
+  expired
+}
+
+// Current-state-only at MVP (Stage 2.1 §14 / Stage 6 §23) — accepted
+// limitation, not an oversight. Historical entitlement reconstruction is
+// explicitly deferred beyond MVP.
+model Entitlement {
+  id         String            @id @default(uuid())
+  studentId  String            @unique @map("student_id")
+  student    StudentProfile    @relation(fields: [studentId], references: [userId])
+  planId     String            @map("plan_id")
+  plan       Plan              @relation(fields: [planId], references: [id])
+  trialStart DateTime?         @map("trial_start") @db.Date
+  trialEnd   DateTime?         @map("trial_end") @db.Date
+  status     EntitlementStatus
+
+  @@map("entitlements")
+}
+
+model UsageCounter {
+  id        String   @id @default(uuid())
+  studentId String   @map("student_id")
+  student   StudentProfile @relation(fields: [studentId], references: [userId])
+  feature   String
+  period    DateTime @db.Date
+  count     Int      @default(0)
+  // Atomicity of increments is an application/query-layer requirement
+  // (Stage 6 §11/§19 — an atomic upsert, never read-then-write), not
+  // expressible as a schema constraint.
+
+  @@unique([studentId, feature, period])
+  @@map("usage_counters")
+}
+
+// ---------------------------------------------------------------------------
+// Admin / Ops
+// ---------------------------------------------------------------------------
+
+model AdminUser {
+  id          String   @id @map("id")
+  user        User     @relation(fields: [id], references: [id])
+  permissions String[] // accepted debt (Stage 2.1 §17/F18) — no controlled vocabulary at MVP
+
+  reviewedMethods CanonicalMethod[]
+  reviewedContent ContentReviewItem[]
+
+  @@map("admin_users")
+}
+
+model AuditLog {
+  id           String   @id @default(uuid())
+  actorId      String   @map("actor_id")
+  actor        User     @relation(fields: [actorId], references: [id])
+  action       String
+  targetTable  String   @map("target_table")
+  targetId     String   @map("target_id")
+  occurredAt   DateTime @default(now()) @map("occurred_at")
+  // Added per Stage 2.1 patch (Finding F8) — optional, write-once, evidentiary.
+  beforeState  Json?    @map("before_state")
+  afterState   Json?    @map("after_state")
+
+  @@index([targetTable, targetId])
+  @@map("audit_logs")
+}
+
+enum ContentReviewItemType {
+  question
+  canonical_method
+}
+
+enum ContentReviewStatus {
+  pending
+  approved
+  rejected
+}
+
+model ContentReviewItem {
+  id         String                @id @default(uuid())
+  itemType   ContentReviewItemType @map("item_type")
+  // Polymorphic — intentionally no FK (Stage 2.1 §21/F15, accepted debt,
+  // mitigated by soft-delete on content tables via Question.isActive).
+  itemId     String                @map("item_id")
+  status     ContentReviewStatus   @default(pending)
+  reviewedById String?             @map("reviewed_by")
+  reviewedBy AdminUser?            @relation(fields: [reviewedById], references: [id])
+
+  @@map("content_review_items")
+}
+
+model FeatureFlag {
+  id      String  @id @default(uuid())
+  key     String  @unique
+  enabled Boolean @default(false)
+
+  @@map("feature_flags")
+}
