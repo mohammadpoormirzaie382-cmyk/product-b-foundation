@@ -1,0 +1,133 @@
+name: Foundation Verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  foundation-verification:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: product_b_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/product_b_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check for package-lock.json
+        id: lockfile-check
+        run: |
+          if [ -f package-lock.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate package-lock.json if missing
+        id: npm-install
+        if: steps.lockfile-check.outputs.present == 'false'
+        run: npm install
+
+      - name: Confirm lockfile now exists
+        run: test -f package-lock.json
+
+      - name: Reproducible install
+        id: npm-ci
+        run: npm ci
+
+      - name: Type check
+        id: typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        id: lint
+        run: npm run lint
+
+      - name: Validate Prisma schema
+        id: prisma-validate
+        run: npm run prisma:validate
+
+      - name: Deploy migrations to fresh PostgreSQL
+        id: migrate-deploy
+        run: npx prisma migrate deploy
+
+      - name: Confirm migration chain
+        id: migrate-status
+        run: npx prisma migrate status
+
+      - name: Verify expected tables exist
+        id: table-check
+        env:
+          PGPASSWORD: postgres
+        run: |
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq postgresql-client
+
+          expected_tables=(
+            users
+            student_profiles
+            concepts
+            mastery_states
+            mastery_evidence_log
+            question_attempts
+            mistakes
+            recommendation_logs
+            objective_weight_profiles
+            audit_logs
+            entitlements
+            usage_counters
+          )
+
+          missing=0
+
+          for t in "${expected_tables[@]}"; do
+            count=$(psql -h localhost -U postgres -d product_b_test -tAc \
+              "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='${t}';")
+
+            if [ "$count" -ne 1 ]; then
+              echo "MISSING TABLE: ${t}"
+              missing=1
+            else
+              echo "OK: ${t}"
+            fi
+          done
+
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Foundation verification summary
+        if: always()
+        run: |
+          echo "## FOUNDATION VERIFICATION RESULT" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Check | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| npm ci | ${{ steps.npm-ci.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| typecheck | ${{ steps.typecheck.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| lint | ${{ steps.lint.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| prisma validate | ${{ steps.prisma-validate.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| migrations | ${{ steps.migrate-deploy.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| migration status | ${{ steps.migrate-status.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| table check | ${{ steps.table-check.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
