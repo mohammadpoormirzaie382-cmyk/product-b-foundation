@@ -49,6 +49,14 @@ jobs:
         if: steps.lockfile-check.outputs.present == 'false'
         run: npm install
 
+      - name: Upload generated package-lock.json
+        if: steps.lockfile-check.outputs.present == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-lock
+          path: package-lock.json
+          retention-days: 14
+          
       - name: Confirm lockfile now exists
         run: test -f package-lock.json
 
