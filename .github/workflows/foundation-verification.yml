@@ -27,6 +27,8 @@ jobs:
 
     env:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/product_b_test
+      AUTH_SECRET: ci-placeholder-secret-not-for-production-use
+      AUTH_URL: http://localhost:3000
 
     steps:
       - uses: actions/checkout@v4
@@ -56,13 +58,17 @@ jobs:
           name: package-lock
           path: package-lock.json
           retention-days: 14
-          
+
       - name: Confirm lockfile now exists
         run: test -f package-lock.json
 
       - name: Reproducible install
         id: npm-ci
         run: npm ci
+
+      - name: Generate Prisma client
+        id: prisma-generate
+        run: npm run prisma:generate
 
       - name: Type check
         id: typecheck
@@ -75,6 +81,10 @@ jobs:
       - name: Validate Prisma schema
         id: prisma-validate
         run: npm run prisma:validate
+
+      - name: Production build
+        id: build
+        run: npm run build
 
       - name: Deploy migrations to fresh PostgreSQL
         id: migrate-deploy
@@ -133,9 +143,11 @@ jobs:
           echo "| Check | Result |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
           echo "| npm ci | ${{ steps.npm-ci.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| prisma generate | ${{ steps.prisma-generate.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| typecheck | ${{ steps.typecheck.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| lint | ${{ steps.lint.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| prisma validate | ${{ steps.prisma-validate.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| production build | ${{ steps.build.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| migrations | ${{ steps.migrate-deploy.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| migration status | ${{ steps.migrate-status.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| table check | ${{ steps.table-check.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
